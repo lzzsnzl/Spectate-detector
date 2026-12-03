@@ -1,0 +1,339 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__SPEC_DETECTOR_UNLOAD) == "function" then pcall(env.__SPEC_DETECTOR_UNLOAD) end
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local container = (typeof(gethui) == "function" and gethui()) or CoreGui
+local existing = container:FindFirstChild("SpectateHUD")
+if existing then existing:Destroy() end
+
+local conns, plrConns, watching, rows, thumbs = {}, {}, {}, {}, {}
+local unloaded, visible, hbConn, pulse, timerAcc = false, false, nil, 0, 0
+
+local function mk(cls, props, parent)
+	local inst = Instance.new(cls)
+	for k, v in pairs(props) do inst[k] = v end
+	if parent then inst.Parent = parent end
+	return inst
+end
+
+local function fmtTime(sec)
+	sec = math.max(0, math.floor(sec))
+	return sec < 60 and (sec .. "s") or string.format("%dm %02ds", math.floor(sec / 60), sec % 60)
+end
+
+local gui = mk("ScreenGui", {
+	Name = "SpectateHUD",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = false,
+	DisplayOrder = 95,
+}, container)
+
+local panel = mk("Frame", {
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -12, 0, 42),
+	Size = UDim2.fromOffset(158, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundColor3 = Color3.fromRGB(12, 14, 20),
+	BackgroundTransparency = 0.1,
+	BorderSizePixel = 0,
+	Visible = false,
+	Active = true,
+}, gui)
+
+local panelScale = mk("UIScale", { Scale = 0.88 }, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 10) }, panel)
+mk("UIGradient", {
+	Rotation = 135,
+	Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 18, 28)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 12, 17)),
+	}),
+}, panel)
+
+local stroke = mk("UIStroke", {
+	Thickness = 1.2,
+	Transparency = 0.15,
+	Color = Color3.new(1, 1, 1),
+}, panel)
+
+local strokeGrad = mk("UIGradient", {
+	Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 65, 95)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(90, 28, 48)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 120, 90)),
+	}),
+}, stroke)
+
+mk("UIPadding", {
+	PaddingTop = UDim.new(0, 7),
+	PaddingBottom = UDim.new(0, 7),
+	PaddingLeft = UDim.new(0, 8),
+	PaddingRight = UDim.new(0, 8),
+}, panel)
+
+mk("UIListLayout", {
+	Padding = UDim.new(0, 5),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, panel)
+
+local header = mk("Frame", {
+	LayoutOrder = 0,
+	Size = UDim2.new(1, 0, 0, 18),
+	BackgroundTransparency = 1,
+}, panel)
+
+local dot = mk("Frame", {
+	Size = UDim2.fromOffset(7, 7),
+	AnchorPoint = Vector2.new(0, 0.5),
+	Position = UDim2.new(0, 1, 0.5, 0),
+	BackgroundColor3 = Color3.fromRGB(255, 65, 90),
+	BorderSizePixel = 0,
+}, header)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+
+mk("TextLabel", {
+	Position = UDim2.new(0, 13, 0, 0),
+	Size = UDim2.new(1, -38, 1, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	TextColor3 = Color3.fromRGB(245, 232, 236),
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "SPECTATING",
+}, header)
+
+local badge = mk("TextLabel", {
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, 0, 0.5, 0),
+	Size = UDim2.fromOffset(22, 15),
+	BackgroundColor3 = Color3.fromRGB(255, 58, 86),
+	BackgroundTransparency = 0.15,
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBold,
+	TextSize = 10,
+	TextColor3 = Color3.new(1, 1, 1),
+	Text = "0",
+}, header)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, badge)
+
+mk("Frame", {
+	LayoutOrder = 1,
+	Size = UDim2.new(1, 0, 0, 1),
+	BackgroundColor3 = Color3.fromRGB(255, 80, 105),
+	BackgroundTransparency = 0.78,
+	BorderSizePixel = 0,
+}, panel)
+
+local dragInput, dragStart, startPos
+conns[#conns + 1] = panel.InputBegan:Connect(function(input)
+	if dragInput then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	dragInput, dragStart, startPos = input, input.Position, panel.Position
+	local endConn
+	endConn = input.Changed:Connect(function()
+		if input.UserInputState == Enum.UserInputState.End then
+			if dragInput == input then dragInput = nil end
+			endConn:Disconnect()
+		end
+	end)
+end)
+
+conns[#conns + 1] = UserInputService.InputChanged:Connect(function(input)
+	if not dragInput then return end
+	if input == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) then
+		local d = input.Position - dragStart
+		panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end
+end)
+
+local function stopAnim()
+	if hbConn then
+		hbConn:Disconnect()
+		hbConn = nil
+	end
+end
+
+local function startAnim()
+	if hbConn then return end
+	timerAcc = 0
+	hbConn = RunService.Heartbeat:Connect(function(dt)
+		pulse += dt
+		timerAcc += dt
+		strokeGrad.Rotation = (pulse * 55) % 360
+		dot.BackgroundTransparency = 0.1 + 0.55 * (0.5 + 0.5 * math.sin(pulse * 5))
+		if timerAcc >= 1 then
+			timerAcc = 0
+			local now = os.clock()
+			for plr, data in pairs(rows) do
+				local t0 = watching[plr]
+				if t0 and data.Time.Parent then data.Time.Text = fmtTime(now - t0) end
+			end
+		end
+	end)
+end
+
+local function setVisible(state)
+	if visible == state then return end
+	visible = state
+	if state then
+		panel.Visible = true
+		panelScale.Scale = 0.88
+		TweenService:Create(panelScale, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+		startAnim()
+	else
+		stopAnim()
+		local tw = TweenService:Create(panelScale, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.88 })
+		tw:Play()
+		tw.Completed:Once(function()
+			if not visible and panel.Parent then panel.Visible = false end
+		end)
+	end
+end
+
+local function createRow(plr)
+	local row = mk("Frame", {
+		Size = UDim2.new(1, 0, 0, 22),
+		BackgroundColor3 = Color3.fromRGB(24, 27, 36),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+	}, panel)
+	mk("UICorner", { CornerRadius = UDim.new(0, 6) }, row)
+	mk("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 0.92, Thickness = 1 }, row)
+
+	local avatar = mk("ImageLabel", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 4, 0.5, 0),
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor3 = Color3.fromRGB(38, 42, 54),
+		BorderSizePixel = 0,
+		Image = thumbs[plr.UserId] or "",
+	}, row)
+	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, avatar)
+
+	if not thumbs[plr.UserId] then
+		task.spawn(function()
+			local ok, img = pcall(Players.GetUserThumbnailAsync, Players, plr.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size48x48)
+			if ok and img then
+				thumbs[plr.UserId] = img
+				if avatar.Parent then avatar.Image = img end
+			end
+		end)
+	end
+
+	mk("TextLabel", {
+		Position = UDim2.new(0, 24, 0, 0),
+		Size = UDim2.new(1, -60, 1, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 11,
+		TextColor3 = Color3.fromRGB(235, 238, 245),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = plr.DisplayName,
+	}, row)
+
+	local timeLbl = mk("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -5, 0.5, 0),
+		Size = UDim2.fromOffset(34, 14),
+		BackgroundColor3 = Color3.fromRGB(255, 70, 95),
+		BackgroundTransparency = 0.85,
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamBold,
+		TextSize = 9,
+		TextColor3 = Color3.fromRGB(255, 145, 160),
+		Text = "0s",
+	}, row)
+	mk("UICorner", { CornerRadius = UDim.new(0, 4) }, timeLbl)
+
+	TweenService:Create(row, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.25 }):Play()
+	return { Frame = row, Time = timeLbl }
+end
+
+local function syncUI()
+	if unloaded then return end
+	local list = {}
+	for plr in pairs(watching) do
+		if plr.Parent == Players then
+			list[#list + 1] = plr
+		else
+			watching[plr] = nil
+		end
+	end
+	table.sort(list, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
+
+	for plr, data in pairs(rows) do
+		if not watching[plr] then
+			data.Frame:Destroy()
+			rows[plr] = nil
+		end
+	end
+
+	local count = #list
+	badge.Text = tostring(count)
+	setVisible(count > 0)
+	if count == 0 then return end
+
+	local now = os.clock()
+	for i, plr in ipairs(list) do
+		local data = rows[plr] or createRow(plr)
+		rows[plr] = data
+		data.Frame.LayoutOrder = i + 1
+		data.Time.Text = fmtTime(now - (watching[plr] or now))
+	end
+end
+
+local function refreshPlayer(plr)
+	if unloaded or plr == LocalPlayer then return end
+	local isWatching = plr:GetAttribute("SpectateTargetUserId") == LocalPlayer.UserId
+	if isWatching and not watching[plr] then
+		watching[plr] = os.clock()
+		syncUI()
+	elseif not isWatching and watching[plr] then
+		watching[plr] = nil
+		syncUI()
+	end
+end
+
+local function trackPlayer(plr)
+	if plr == LocalPlayer or plrConns[plr] then return end
+	refreshPlayer(plr)
+	plrConns[plr] = plr:GetAttributeChangedSignal("SpectateTargetUserId"):Connect(function()
+		refreshPlayer(plr)
+	end)
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do trackPlayer(plr) end
+conns[#conns + 1] = Players.PlayerAdded:Connect(trackPlayer)
+conns[#conns + 1] = Players.PlayerRemoving:Connect(function(plr)
+	if plrConns[plr] then
+		plrConns[plr]:Disconnect()
+		plrConns[plr] = nil
+	end
+	if watching[plr] then
+		watching[plr] = nil
+		syncUI()
+	end
+end)
+
+env.__SPEC_DETECTOR_UNLOAD = function()
+	if unloaded then return end
+	unloaded = true
+	stopAnim()
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	for _, c in pairs(plrConns) do pcall(function() c:Disconnect() end) end
+	table.clear(conns)
+	table.clear(plrConns)
+	table.clear(watching)
+	table.clear(rows)
+	if gui then pcall(function() gui:Destroy() end) end
+	env.__SPEC_DETECTOR_UNLOAD = nil
+end

@@ -1,1 +1,0 @@
-# Spectate-detector
